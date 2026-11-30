@@ -1,4 +1,4 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -143,6 +143,7 @@ struct State {
     loadouts: HashMap<PlayerId, Loadout>,
     flights: Vec<Airborne>,
     flights_in_progress: usize,
+    throws_in_progress: HashSet<PlayerId>,
     armed: Vec<ArmedSheep>,
     healings: Vec<ActiveHealing>,
     warps: Vec<ActiveWarp>,
@@ -196,6 +197,7 @@ impl Game {
                 loadouts: HashMap::new(),
                 flights: Vec::new(),
                 flights_in_progress: 0,
+                throws_in_progress: HashSet::new(),
                 armed: Vec::new(),
                 healings: Vec::new(),
                 warps: Vec::new(),
@@ -736,6 +738,9 @@ impl Game {
             {
                 return false;
             }
+            if !state.throws_in_progress.insert(id) {
+                return false;
+            }
             let trail = state
                 .loadouts
                 .get(&id)
@@ -743,7 +748,9 @@ impl Game {
             (team, trail)
         };
         if kind == SheepKind::Healing {
-            return self.place_healing(player, team).await;
+            let placed = self.place_healing(player, team).await;
+            self.lock().throws_in_progress.remove(&id);
+            return placed;
         }
         let eye = Vec3 {
             x: player.position.x,
@@ -772,6 +779,7 @@ impl Game {
                     "impossible de faire apparaître un mouton pour {} : {error}",
                     player.name
                 );
+                self.lock().throws_in_progress.remove(&id);
                 return false;
             }
         };
@@ -814,6 +822,7 @@ impl Game {
         if let Some(announcement) = launch_announcement(kind, team) {
             self.run(vec![announcement]).await;
         }
+        self.lock().throws_in_progress.remove(&id);
         true
     }
 
@@ -1954,6 +1963,16 @@ mod tests {
         assert!(can_launch(0 + MAX_CONCURRENT_FLIGHTS - 1));
         assert!(!can_launch(0 + MAX_CONCURRENT_FLIGHTS));
         assert!(!can_launch(1 + MAX_CONCURRENT_FLIGHTS - 1));
+    }
+
+    #[test]
+    fn a_second_throw_from_the_same_player_is_rejected_while_one_is_in_progress() {
+        let mut throws_in_progress = HashSet::new();
+        let id = PlayerId(42);
+        assert!(throws_in_progress.insert(id));
+        assert!(!throws_in_progress.insert(id));
+        throws_in_progress.remove(&id);
+        assert!(throws_in_progress.insert(id));
     }
 
     #[tokio::test]
