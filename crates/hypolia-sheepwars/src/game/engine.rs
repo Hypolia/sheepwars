@@ -142,6 +142,7 @@ struct State {
     names: HashMap<PlayerId, String>,
     loadouts: HashMap<PlayerId, Loadout>,
     flights: Vec<Airborne>,
+    flights_in_progress: usize,
     armed: Vec<ArmedSheep>,
     healings: Vec<ActiveHealing>,
     warps: Vec<ActiveWarp>,
@@ -194,6 +195,7 @@ impl Game {
                 names: HashMap::new(),
                 loadouts: HashMap::new(),
                 flights: Vec::new(),
+                flights_in_progress: 0,
                 armed: Vec::new(),
                 healings: Vec::new(),
                 warps: Vec::new(),
@@ -729,7 +731,9 @@ impl Game {
             let Some((_, team)) = standing.into_iter().find(|(member, _)| *member == id) else {
                 return false;
             };
-            if !state.session.is_playing() || !can_launch(state.flights.len()) {
+            if !state.session.is_playing()
+                || !can_launch(state.flights.len() + state.flights_in_progress)
+            {
                 return false;
             }
             let trail = state
@@ -1096,12 +1100,9 @@ impl Game {
                 .collect();
             let player_map = state.players.clone();
             let void_fall_y = state.session.layout().settings().void_fall_y;
-            (
-                std::mem::take(&mut state.flights),
-                players_with_teams,
-                player_map,
-                void_fall_y,
-            )
+            let taken = std::mem::take(&mut state.flights);
+            state.flights_in_progress = taken.len();
+            (taken, players_with_teams, player_map, void_fall_y)
         };
 
         let mut next = Vec::with_capacity(flights.len());
@@ -1317,8 +1318,16 @@ impl Game {
         state.armed.extend(new_armed);
         state.warps.extend(new_warps);
         next.extend(children);
-        next.truncate(MAX_CONCURRENT_FLIGHTS.saturating_sub(state.flights.len()));
+        let room = MAX_CONCURRENT_FLIGHTS.saturating_sub(state.flights.len());
+        if next.len() > room {
+            for dropped in next.drain(room..) {
+                dropped.entity.remove();
+                state.sheep_kinds.remove(&dropped.entity.entity_id);
+                state.last_sheep_damager.remove(&dropped.entity.entity_id);
+            }
+        }
         state.flights.extend(next);
+        state.flights_in_progress = 0;
     }
 
     async fn advance_armed(&self) {
@@ -1442,7 +1451,13 @@ impl Game {
                 .insert(child.entity.entity_id, child.flight.kind);
         }
         let room = MAX_CONCURRENT_FLIGHTS.saturating_sub(state.flights.len());
-        children.truncate(room);
+        if children.len() > room {
+            for dropped in children.drain(room..) {
+                dropped.entity.remove();
+                state.sheep_kinds.remove(&dropped.entity.entity_id);
+                state.last_sheep_damager.remove(&dropped.entity.entity_id);
+            }
+        }
         state.flights.extend(children);
         state.armed.extend(next_armed);
     }
@@ -1932,6 +1947,13 @@ mod tests {
         let started = Instant::now();
         assert!(!wait_until_idle(&in_flight, Duration::from_millis(200)).await);
         assert!(started.elapsed() >= Duration::from_millis(200));
+    }
+
+    #[test]
+    fn flights_being_processed_still_count_toward_the_launch_cap() {
+        assert!(can_launch(0 + MAX_CONCURRENT_FLIGHTS - 1));
+        assert!(!can_launch(0 + MAX_CONCURRENT_FLIGHTS));
+        assert!(!can_launch(1 + MAX_CONCURRENT_FLIGHTS - 1));
     }
 
     #[tokio::test]
